@@ -2,6 +2,14 @@
 
 [English](./CHANGELOG.MD) | [中文](./CHANGELOG_CN.MD)
 
+
+## v2.0.0 - 2026-12-20
+
+- 新增通过 K230 UART XDFU 对 nRF9151 应用固件执行 application-only 更新。
+- 新增 MCUboot 双槽应用更新流程，支持 TEST/CONFIRM 健康确认，未确认时回退。
+- 通过 `AT#XDFUSTATUS` 监控更新版本、槽位和确认状态。
+- 此配置禁止 modem full FOTA，仅更新 nRF9151 应用，不更新 LTE modem。
+
 ## v1.99.3 - 2026-11-25
 
 - 当蜂窝 PDP 上下文未提供 DNS 服务器时，为 modem offload socket 请求增加可配置的
