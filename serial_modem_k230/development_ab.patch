@@ -1,0 +1,355 @@
+--- a/app/src/main.c
++++ b/app/src/main.c
+@@ -208,67 +208,40 @@
+ 	sm_fota_info   = (dfu_res == NRF_MODEM_DFU_RESULT_OK) ? 0 : dfu_res;
+ }
+
+-static void check_app_fota_status(void)
+-{
+-	/** When a TEST image is swapped to primary partition and booted by MCUBOOT,
+-	 * the API mcuboot_swap_type() will return BOOT_SWAP_TYPE_REVERT. By this type
+-	 * MCUBOOT means that the TEST image is booted OK and, if it's not confirmed
+-	 * next, it'll be swapped back to secondary partition and original application
+-	 * image will be restored to the primary partition (so-called Revert).
+-	 */
+-	const int type = mcuboot_swap_type();
+-	int ret = 0;
+-
+-	switch (type) {
+-	/** Attempt to boot the contents of slot 0. */
+-	case BOOT_SWAP_TYPE_NONE:
+-		/* Normal boot, nothing happened, do nothing. */
+-		return;
+-	/** Swap to slot 1. Absent a confirm command, revert back on next boot. */
+-	case BOOT_SWAP_TYPE_TEST:
+-	/** Swap to slot 1, and permanently switch to booting its contents. */
+-	case BOOT_SWAP_TYPE_PERM:
+-	/** Swap failed because image to be run is not valid. */
+-	case BOOT_SWAP_TYPE_FAIL:
+-		break;
+-	/** Swap back to alternate slot. A confirm changes this state to NONE. */
+-	case BOOT_SWAP_TYPE_REVERT:
+-		/* Happens on a successful application FOTA.
+-		 * boot_write_img_confirmed() resolves the flash area via
+-		 * slot_0_partition. It writes image_ok where MCUboot expects it.
+-		 */
+-		ret = boot_write_img_confirmed_multi(0);
+-		LOG_INF("boot_write_img_confirmed_multi: %d", ret);
+-		break;
+-	}
+-	/* Only report FOTA completion if an app FOTA was in progress.
+-	 * sm_fota_type is loaded from NVS; NONE means DFU or no update.
+-	 */
+-	if (sm_fota_type != SM_FOTA_TYPE_APP) {
+-		return;
+-	}
+-	sm_fota_status = (type == BOOT_SWAP_TYPE_REVERT && ret == 0)
+-			? FOTA_STATUS_OK : FOTA_STATUS_ERROR;
+-	sm_fota_info   = (type == BOOT_SWAP_TYPE_REVERT) ? ret : type;
+-	sm_fota_stage  = FOTA_STAGE_COMPLETE;
+-}
+-
+-static int bootloader_mode_init(void)
+-{
+-	int ret;
+-
+-	ret = nrf_modem_lib_bootloader_init();
+-	if (ret) {
+-		LOG_ERR("Failed to initialize bootloader mode: %d", ret);
+-		return ret;
+-	}
+-	LOG_INF("Bootloader mode initiated successfully");
+-
+-	urc_send("Bootloader mode ready\r\n");
+-
+-	sm_bootloader_mode_enabled = true;
+-
++/* Development profile: leave a TEST image reversible until the host
++ * has checked the modem, UART and expected firmware identity.
++ */
++static atomic_t app_ready;
++
++SM_AT_CMD_CUSTOM(xdfustatus, "AT#XDFUSTATUS", handle_at_xdfustatus);
++static int handle_at_xdfustatus(enum at_parser_cmd_type cmd_type, struct at_parser *parser,
++                              uint32_t param_count)
++{
++	if (cmd_type != AT_PARSER_CMD_TYPE_SET || param_count != 1) {
++		return -EINVAL;
++	}
++
++	/* Bootloader layout revision and AT ABI are both 1 in this profile. */
++	rsp_send("\r\n#XDFUSTATUS: t-display-k230,%u,%s,%u,1,1,%d,%d,%d\r\n",
++		 CONFIG_FW_INFO_HARDWARE_ID, CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION,
++		 CONFIG_FW_INFO_FIRMWARE_VERSION, mcuboot_swap_type(),
++		 boot_is_img_confirmed(), (int)atomic_get(&app_ready));
+ 	return 0;
++}
++
++SM_AT_CMD_CUSTOM(xdfuconfirm, "AT#XDFUCONFIRM", handle_at_xdfuconfirm);
++static int handle_at_xdfuconfirm(enum at_parser_cmd_type cmd_type, struct at_parser *parser,
++                               uint32_t param_count)
++{
++	if (cmd_type != AT_PARSER_CMD_TYPE_SET || param_count != 1 ||
++	    !atomic_get(&app_ready) || mcuboot_swap_type() != BOOT_SWAP_TYPE_REVERT) {
++		return -EPERM;
++	}
++
++	int err = boot_write_img_confirmed_multi(0);
++
++	LOG_INF("Application TEST confirmation: %d", err);
++	return err;
+ }
+
+ #if defined(CONFIG_SM_K230_DNS_FALLBACK)
+@@ -380,18 +353,8 @@
+ 	LOG_DBG("RR: 0x%08x", rr);
+
+ 	if (sm_bootloader_mode_requested) {
+-		/* Clear bootloader mode flag */
+-		ret = bootloader_mode_request(false);
+-		if (ret) {
+-			LOG_ERR("Failed to clear bootloader mode flag, starting SM in normal mode");
+-		} else {
+-			ret = bootloader_mode_init();
+-			if (ret) {
+-				LOG_ERR("Failed to initialize bootloader mode: %d", ret);
+-				goto exit_reboot;
+-			}
+-			return ret;
+-		}
++		/* Ignore a stale modem DFU request from an earlier profile. */
++		(void)bootloader_mode_request(false);
+ 	}
+
+ #if defined(CONFIG_SM_FULL_FOTA)
+@@ -409,8 +372,7 @@
+ 		} else if (ret == -EIO) {
+ 			LOG_ERR("Please program full modem firmware with the bootloader or "
+ 				"external tools");
+-			(void)bootloader_mode_request(true);
+-			goto exit_reboot;
++			return ret;
+ 		}
+ 	}
+
+@@ -422,7 +384,10 @@
+
+ 	sm_fota_mcuboot_bl_boot_check();
+
+-	check_app_fota_status();
++	atomic_set(&app_ready, !sm_init_failed && ret == 0);
++	LOG_INF("K230 %s %s swap=%d confirmed=%d", CONFIG_SM_CUSTOMER_VERSION,
++		CONFIG_MCUBOOT_IMGTOOL_SIGN_VERSION, mcuboot_swap_type(),
++		boot_is_img_confirmed());
+
+ 	if (sm_init_failed) {
+ 		urc_send(SM_SYNC_ERR_STR);
+@@ -440,9 +405,5 @@
+ 	LOG_INF("Serial Modem");
+
+ 	return ret;
+-
+-exit_reboot:
+-	sm_log_flush();
+-	sys_reboot(SYS_REBOOT_COLD);
+ }
+ SYS_INIT(sm_main, APPLICATION, 100);
+--- a/app/src/sm_at_dfu.c
++++ b/app/src/sm_at_dfu.c
+@@ -8,6 +8,7 @@
+ #include <stdint.h>
+ #include <errno.h>
+ #include <zephyr/kernel.h>
++#include <zephyr/dfu/mcuboot.h>
+ #include <zephyr/sys/reboot.h>
+ #include <zephyr/logging/log.h>
+ #include <zephyr/logging/log_ctrl.h>
+@@ -78,6 +79,9 @@
+ static enum xdfu_image_type xdfu_current_image_type;
+ static uint32_t xdfu_bytes_written;
+ static int xdfu_status;
++/* A failed stream must be restarted from INIT. Never append a duplicate chunk. */
++static size_t app_image_size;
++static size_t app_image_written;
+
+ static void delta_dfu_evt_handler(enum dfu_target_evt_id evt_id)
+ {
+@@ -234,6 +238,12 @@
+ 			xdfu_current_image_type, DFU_OPERATION_DATA_WRITE,
+ 			xdfu_status ? -1 : 0);
+
++		if (xdfu_status == 0) {
++			app_image_written += xdfu_bytes_written;
++		} else {
++			app_image_size = 0;
++		}
++
+ 		/* Reset for next chunk. */
+ 		xdfu_bytes_written = 0;
+ 		xdfu_status = 0;
+@@ -264,7 +274,7 @@
+ 			return err;
+ 		}
+
+-		if (sm_bootloader_mode_enabled && type != DFU_TYPE_FULL_MFW) {
++		if (type != DFU_TYPE_APP || sm_bootloader_mode_enabled) {
+ 			LOG_ERR("DFU type %d is not supported in bootloader mode", type);
+ 			return -EOPNOTSUPP;
+ 		}
+@@ -280,6 +290,12 @@
+ 				return err;
+ 			}
+
++			if (param_count != 3 || size == 0 || size > PARTITION_SIZE(slot1_partition) - 2 * 4096 ||
++			    mcuboot_swap_type() != BOOT_SWAP_TYPE_NONE || !boot_is_img_confirmed()) {
++				return -EINVAL;
++			}
++
++			app_image_size = 0;
+ 			if (!app_dfu_buffer_initialized) {
+ 				err = dfu_target_mcuboot_set_buf(app_dfu_buffer,
+ 								 APP_DFU_BUFFER_SIZE);
+@@ -302,6 +318,8 @@
+ 				return err;
+ 			}
+
++			app_image_size = size;
++			app_image_written = 0;
+ 			LOG_INF("%s DFU initialized successfully",
+ 				type == DFU_TYPE_APP ? "MCUboot" : "MCUboot bootloader");
+ 			return 0;
+@@ -343,24 +361,7 @@
+ 			return -EINVAL;
+ 		}
+ 	case AT_PARSER_CMD_TYPE_TEST:
+-#if defined(CONFIG_SM_DFU_MODEM_FULL)
+-#if defined(SM_DFU_BL_SUPPORTED)
+-		rsp_send("\r\n#XDFUINIT: (%d,%d,%d,%d),<size>\r\n",
+-			DFU_TYPE_APP, DFU_TYPE_DELTA_MFW, DFU_TYPE_FULL_MFW,
+-			DFU_TYPE_MCUBOOT_BL);
+-#else
+-		rsp_send("\r\n#XDFUINIT: (%d,%d,%d),<size>\r\n",
+-			DFU_TYPE_APP, DFU_TYPE_DELTA_MFW, DFU_TYPE_FULL_MFW);
+-#endif
+-#else
+-#if defined(SM_DFU_BL_SUPPORTED)
+-		rsp_send("\r\n#XDFUINIT: (%d,%d,%d),<size>\r\n",
+-			DFU_TYPE_APP, DFU_TYPE_DELTA_MFW, DFU_TYPE_MCUBOOT_BL);
+-#else
+-		rsp_send("\r\n#XDFUINIT: (%d,%d),<size>\r\n",
+-			DFU_TYPE_APP, DFU_TYPE_DELTA_MFW);
+-#endif
+-#endif
++		rsp_send("\r\n#XDFUINIT: (0),<size>\r\n");
+ 		return 0;
+ 	default:
+ 		LOG_ERR("Invalid command type: %d", cmd_type);
+@@ -383,7 +384,7 @@
+ 			return err;
+ 		}
+
+-		if (sm_bootloader_mode_enabled && type != DFU_TYPE_FULL_MFW) {
++		if (type != DFU_TYPE_APP || sm_bootloader_mode_enabled) {
+ 			LOG_ERR("DFU type %d is not supported in bootloader mode", type);
+ 			return -EOPNOTSUPP;
+ 		}
+@@ -408,8 +409,12 @@
+ 				return err;
+ 			}
+
+-			if (xdfu_app_datamode_context.len == 0) {
+-				LOG_ERR("Length cannot be 0");
++			if (xdfu_app_datamode_context.addr != app_image_written ||
++			    xdfu_app_datamode_context.len == 0 ||
++			    xdfu_app_datamode_context.len > APP_DFU_BUFFER_SIZE ||
++			    app_image_written >= app_image_size ||
++			    xdfu_app_datamode_context.len > app_image_size - app_image_written) {
++				LOG_ERR("Invalid application offset or length");
+ 				return -EINVAL;
+ 			}
+
+@@ -511,24 +516,7 @@
+ 			return -EINVAL;
+ 		}
+ 	case AT_PARSER_CMD_TYPE_TEST:
+-#if defined(CONFIG_SM_DFU_MODEM_FULL)
+-#if defined(SM_DFU_BL_SUPPORTED)
+-		rsp_send("\r\n#XDFUWRITE: (%d,%d,%d,%d),<addr>,<len>\r\n",
+-			DFU_TYPE_APP, DFU_TYPE_DELTA_MFW, DFU_TYPE_FULL_MFW,
+-			DFU_TYPE_MCUBOOT_BL);
+-#else
+-		rsp_send("\r\n#XDFUWRITE: (%d,%d,%d),<addr>,<len>\r\n",
+-			DFU_TYPE_APP, DFU_TYPE_DELTA_MFW, DFU_TYPE_FULL_MFW);
+-#endif
+-#else
+-#if defined(SM_DFU_BL_SUPPORTED)
+-		rsp_send("\r\n#XDFUWRITE: (%d,%d,%d),<addr>,<len>\r\n",
+-			DFU_TYPE_APP, DFU_TYPE_DELTA_MFW, DFU_TYPE_MCUBOOT_BL);
+-#else
+-		rsp_send("\r\n#XDFUWRITE: (%d,%d),<addr>,<len>\r\n",
+-			DFU_TYPE_APP, DFU_TYPE_DELTA_MFW);
+-#endif
+-#endif
++		rsp_send("\r\n#XDFUWRITE: (0),<addr>,<len>\r\n");
+ 		return 0;
+ 	default:
+ 		LOG_ERR("Invalid command type: %d", cmd_type);
+@@ -553,7 +541,7 @@
+ 			return err;
+ 		}
+
+-		if (sm_bootloader_mode_enabled && type != DFU_TYPE_FULL_MFW) {
++		if (type != DFU_TYPE_APP || sm_bootloader_mode_enabled) {
+ 			LOG_ERR("DFU type %d is not supported in bootloader mode", type);
+ 			return -EOPNOTSUPP;
+ 		}
+@@ -563,6 +551,10 @@
+ #if defined(SM_DFU_BL_SUPPORTED)
+ 		case DFU_TYPE_MCUBOOT_BL:
+ #endif
++			if (param_count != 2 || !app_image_size || app_image_written != app_image_size) {
++				return -EINVAL;
++			}
++			app_image_size = 0;
+ 			err = dfu_target_mcuboot_done(true);
+ 			if (err) {
+ 				LOG_ERR("%s update finalize failed: %d",
+@@ -641,24 +633,7 @@
+ 			return -EINVAL;
+ 		}
+ 	case AT_PARSER_CMD_TYPE_TEST:
+-#if defined(CONFIG_SM_DFU_MODEM_FULL)
+-#if defined(SM_DFU_BL_SUPPORTED)
+-		rsp_send("\r\n#XDFUAPPLY: (%d,%d,%d,%d)\r\n",
+-			DFU_TYPE_APP, DFU_TYPE_DELTA_MFW, DFU_TYPE_FULL_MFW,
+-			DFU_TYPE_MCUBOOT_BL);
+-#else
+-		rsp_send("\r\n#XDFUAPPLY: (%d,%d,%d)\r\n",
+-			DFU_TYPE_APP, DFU_TYPE_DELTA_MFW, DFU_TYPE_FULL_MFW);
+-#endif
+-#else
+-#if defined(SM_DFU_BL_SUPPORTED)
+-		rsp_send("\r\n#XDFUAPPLY: (%d,%d,%d)\r\n",
+-			DFU_TYPE_APP, DFU_TYPE_DELTA_MFW, DFU_TYPE_MCUBOOT_BL);
+-#else
+-		rsp_send("\r\n#XDFUAPPLY: (%d,%d)\r\n",
+-			DFU_TYPE_APP, DFU_TYPE_DELTA_MFW);
+-#endif
+-#endif
++		rsp_send("\r\n#XDFUAPPLY: (0)\r\n");
+ 		return 0;
+ 	default:
+ 		LOG_ERR("Invalid command type: %d", cmd_type);
+--- a/app/src/sm_at_fota.c
++++ b/app/src/sm_at_fota.c
+@@ -373,6 +373,10 @@
+ 		if (err < 0) {
+ 			return err;
+ 		}
++		/* Development updates use only application XDFU over UART. */
++		if (op != SM_FOTA_STOP) {
++			return -EOPNOTSUPP;
++		}
+ 		switch (op) {
+ 		case SM_FOTA_STOP:
+ 			err = fota_download_cancel();
